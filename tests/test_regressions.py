@@ -598,6 +598,132 @@ class TestBaselineAndCli(TmpCase):
         self.assertTrue(log.is_file())
 
 
+# --- exception handling -------------------------------------------------------
+
+class TestExceptionHandling(TmpCase):
+    def test_embed_lookup_failure_is_logged_before_token_fallback(self):
+        """`_embed_pairs` discarded local embedding errors, so coverage output
+        said only 'token overlap' with no way to diagnose the failed lookup."""
+        from types import SimpleNamespace
+        client = SimpleNamespace(host="http://ollama.invalid")
+        with mock.patch("urllib.request.urlopen", side_effect=OSError("down")):
+            with self.assertLogs("surgeon.coverage", level="WARNING") as logs:
+                self.assertIsNone(coverage._embed_pairs(client, [], {}))
+        self.assertIn("embedding lookup failed", "\n".join(logs.output))
+
+    def test_doctor_embed_probe_failure_is_logged(self):
+        """`doctor` silently omitted the embedding-model row when its Ollama
+        probe failed, hiding the failure the command exists to diagnose."""
+        from types import SimpleNamespace
+        args = SimpleNamespace(model="m", host="http://ollama.invalid")
+        with mock.patch.object(cli.OllamaClient, "available", return_value=(True, "ok")), \
+                mock.patch("urllib.request.urlopen", side_effect=OSError("down")):
+            with self.assertLogs("surgeon.cli", level="WARNING") as logs:
+                cli.cmd_doctor(args)
+        self.assertIn("embedding-model probe failed", "\n".join(logs.output))
+
+    def test_extract_json_propagates_unexpected_parser_errors(self):
+        """Malformed JSON is an expected None result; an unexpected parser
+        failure is a defect and must not be swallowed as 'no JSON'."""
+        from surgeon import semantic
+        with mock.patch("surgeon.semantic.json.loads",
+                        side_effect=RecursionError("too deep")):
+            with self.assertRaises(RecursionError):
+                semantic.extract_json('{"x": 1}')
+
+    def test_git_root_propagates_unexpected_subprocess_errors(self):
+        """A missing or timed-out git binary means no detected root; an
+        unexpected subprocess failure is a defect and must propagate."""
+        from surgeon import adopt
+        with mock.patch("subprocess.run", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                adopt._git_root(self.root)
+
+    def test_verify_works_propagates_unexpected_subprocess_errors(self):
+        """Environment probing treats an unusable tool as absent, but must not
+        convert an unexpected subprocess failure into a false negative."""
+        with mock.patch("subprocess.run", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                envmod._verify_works("python", "/usr/bin/python")
+
+    def test_main_propagates_unexpected_stream_reconfigure_errors(self):
+        """Streams without `reconfigure` are expected; an unexpected stream
+        failure must not be swallowed before argument parsing even starts."""
+        class BrokenStream:
+            def reconfigure(self, **kwargs):
+                raise RuntimeError("boom")
+
+        with mock.patch.object(cli.sys, "stdout", BrokenStream()), \
+                mock.patch.object(cli.sys, "stderr", BrokenStream()):
+            with self.assertRaises(RuntimeError):
+                cli.main(["rules"])
+
+    def test_malformed_embedding_response_is_logged_before_fallback(self):
+        """A malformed local embedding payload must fall back to deterministic
+        token overlap with a diagnostic instead of disappearing silently."""
+        from types import SimpleNamespace
+
+        class Response:
+            def __init__(self, vector):
+                self.vector = vector
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps({"embeddings": [self.vector]}).encode()
+
+        skill = self.skill("demo")
+        client = SimpleNamespace(host="http://ollama.invalid")
+        for vector in (["not-a-number"], [float("nan")]):
+            with self.subTest(vector=vector), \
+                    mock.patch("urllib.request.urlopen", return_value=Response(vector)):
+                with self.assertLogs("surgeon.coverage", level="WARNING") as logs:
+                    self.assertIsNone(coverage._embed_pairs(client, [skill], {0: "demo"}))
+                self.assertIn("malformed vector", "\n".join(logs.output))
+
+    def test_expected_probe_timeouts_keep_existing_fallbacks(self):
+        """Narrowing must not change the intended fallback for a missing or
+        timed-out executable probe."""
+        from surgeon import adopt
+        timeout = subprocess.TimeoutExpired(["tool", "--version"], 10)
+        with mock.patch("subprocess.run", side_effect=timeout):
+            self.assertIsNone(adopt._git_root(self.root))
+            self.assertIsNone(envmod._verify_works("python", "/usr/bin/python"))
+
+    def test_stream_without_reconfigure_still_runs_cli(self):
+        """Narrowing must preserve support for plain stream objects."""
+        class PlainStream:
+            def __init__(self):
+                self.text = ""
+
+            def write(self, text):
+                self.text += text
+
+            def flush(self):
+                pass
+
+        out, err = PlainStream(), PlainStream()
+        with mock.patch.object(cli.sys, "stdout", out), \
+                mock.patch.object(cli.sys, "stderr", err):
+            self.assertEqual(0, cli.main(["rules"]))
+        self.assertIn("S001", out.text)
+
+    def test_extract_json_expected_malformed_and_unicode_cases(self):
+        """Malformed model output stays a None result while valid unicode JSON
+        inside prose or a fence still extracts."""
+        from surgeon import semantic
+        self.assertIsNone(semantic.extract_json(""))
+        self.assertIsNone(semantic.extract_json("not json"))
+        self.assertIsNone(semantic.extract_json("{broken"))
+        self.assertEqual({"x": "雪"}, semantic.extract_json('{"x": "雪"}'))
+        self.assertEqual({"x": 1}, semantic.extract_json('prefix {"x": 1} suffix'))
+        self.assertEqual([1], semantic.extract_json('```json\n[1]\n```'))
+
+
 # --- implicit state machines (audit: IMPLICIT-STATE-MACHINES.md) --------------
 
 class TestCmdResultStatus(TmpCase):

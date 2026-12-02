@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import platform
 import shutil
+import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -65,13 +66,13 @@ def _verify_works(tool: str, path: str | None) -> str | None:
         return None
     if tool in ("python3", "python", "py", "node", "uv", "bun", "deno"):
         try:
-            import subprocess
             r = subprocess.run([tool, "--version"], capture_output=True,
                                text=True, timeout=10)
             out = (r.stdout or "") + (r.stderr or "")
             if r.returncode != 0 or "Microsoft Store" in out or "not found" in out.lower():
                 return None
-        except Exception:
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            # A tool that cannot execute or answer `--version` is absent here.
             return None
     return path
 

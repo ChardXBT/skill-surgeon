@@ -8,12 +8,15 @@ with a local model - which user intents the library can't serve at all.
 
 from __future__ import annotations
 
+import logging
 import re
 from collections import Counter
 from dataclasses import dataclass, field
 
 from .discover import is_nested
 from .model import Skill
+
+logger = logging.getLogger(__name__)
 
 # Trigger phrasing: an explicit condition for loading the skill. "Use when",
 # "Use for", "Use before committing", "Invoke when", "Load at session
@@ -92,9 +95,20 @@ def _embed_pairs(client, skills: list[Skill],
             f"{client.host}/api/embed", data=payload,
             headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=30) as r:
-            vecs = json.loads(r.read()).get("embeddings", [])
-        if len(vecs) != len(skills):
-            return None
+            data = json.loads(r.read())
+        if not isinstance(data, dict):
+            raise ValueError("embedding response is not a JSON object")
+        vecs = data.get("embeddings", [])
+        if not isinstance(vecs, list) or len(vecs) != len(skills):
+            raise ValueError("embedding response count does not match skill count")
+        for vec in vecs:
+            if not isinstance(vec, list) or any(not isinstance(x, (int, float)) or
+                                                isinstance(x, bool) or
+                                                not math.isfinite(x) for x in vec):
+                raise ValueError("embedding response contains a malformed vector")
+        if len({len(vec) for vec in vecs}) > 1:
+            raise ValueError("embedding response vectors have inconsistent dimensions")
+
         def cos(a, b):
             d = math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(x * x for x in b))
             return sum(x * y for x, y in zip(a, b)) / d if d else 0.0
@@ -109,7 +123,9 @@ def _embed_pairs(client, skills: list[Skill],
                     out.append((lab.get(i, skills[i].slug), lab.get(j, skills[j].slug),
                                 round(sim, 2)))
         return out
-    except Exception:
+    except (OSError, UnicodeError, ValueError, OverflowError) as exc:
+        logger.warning("embedding lookup failed; falling back to token overlap (%s: %s)",
+                       type(exc).__name__, exc)
         return None
 
 
