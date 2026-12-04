@@ -57,21 +57,21 @@ def extract_json(text: str):
     text = text.strip()
     try:
         return json.loads(text)
-    except Exception:
-        pass
+    except json.JSONDecodeError:
+        pass  # Model output often adds prose; try extracting a JSON span below.
     for open_c, close_c in (("{", "}"), ("[", "]")):
         i, j = text.find(open_c), text.rfind(close_c)
         if i != -1 and j > i:
             try:
                 return json.loads(text[i : j + 1])
-            except Exception:
-                continue
+            except json.JSONDecodeError:
+                continue  # Try the other bracket shape and then fenced JSON.
     m = re.search(r"```(?:json)?\s*([\[{].*[\]}])\s*```", text, re.S)
     if m:
         try:
             return json.loads(m.group(1))
-        except Exception:
-            pass
+        except json.JSONDecodeError:
+            pass  # Invalid model output is an expected no-result case.
     return None
 
 

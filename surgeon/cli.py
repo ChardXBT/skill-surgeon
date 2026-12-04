@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,6 +23,8 @@ from .semantic import DEFAULT_HOST, DEFAULT_MODEL, OllamaClient, analyze
 from .smoke import CMD_STATUSES_BROKEN, CMD_STATUSES_PASS, smoke_test
 from .tailor import T_RULES, tailor_all
 from .watch import watch_all
+
+logger = logging.getLogger(__name__)
 
 
 def _discover(args):
@@ -512,7 +515,8 @@ def cmd_doctor(args) -> int:
     try:
         import yaml  # noqa
         checks.append(("pyyaml", True, ""))
-    except Exception:
+    except ImportError:
+        # PyYAML is optional; the lenient stdlib parser covers most files.
         checks.append(("pyyaml", False, "optional - lenient parser covers most files"))
     client = OllamaClient(model=args.model, host=args.host)
     ok, note = client.available()
@@ -525,8 +529,9 @@ def cmd_doctor(args) -> int:
             checks.append(("nomic-embed-text (semantic coverage)",
                            any("nomic-embed" in n for n in names),
                            "optional - coverage falls back to token overlap"))
-        except Exception:
-            pass
+        except (OSError, UnicodeError, ValueError) as exc:
+            logger.warning("embedding-model probe failed; omitting optional check (%s: %s)",
+                           type(exc).__name__, exc)
     checks.append(("`surgeon` on PATH", shutil.which("surgeon") is not None,
                    "optional - `python -m surgeon` always works"))
     print(f"\n  DOCTOR - skill-surgeon {__version__} self-check")
@@ -670,7 +675,8 @@ def main(argv=None) -> int:
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:
+        except (AttributeError, OSError, ValueError):
+            # Streams without reconfigure still work with their original encoding.
             pass
     args = build_parser().parse_args(argv)
     return args.func(args)

@@ -38,7 +38,8 @@ def _git_root(path: Path) -> Path | None:
         r = subprocess.run(["git", "-C", str(path), "rev-parse", "--show-toplevel"],
                            capture_output=True, text=True, timeout=10)
         return Path(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip() else None
-    except Exception:
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        # Workspace detection is a heuristic; unavailable git output means no root.
         return None
 
 
