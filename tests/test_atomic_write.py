@@ -93,6 +93,28 @@ class TestAtomicWriteText(unittest.TestCase):
             self.assertEqual("new\n", target.read_text(encoding="utf-8"))
             self.assertEqual(0o640, stat.S_IMODE(target.stat().st_mode))
 
+    def test_fsync_runs_before_replace(self):
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "state.json"
+            real_fsync = os.fsync
+            real_replace = os.replace
+            events = []
+
+            def fsync(fd):
+                events.append("fsync")
+                return real_fsync(fd)
+
+            def replace(src, dst):
+                events.append("replace")
+                return real_replace(src, dst)
+
+            with mock.patch("surgeon.atomic.os.fsync", side_effect=fsync), \
+                    mock.patch("surgeon.atomic.os.replace", side_effect=replace):
+                atomic_write_text(target, "new\n")
+
+            self.assertEqual(["fsync", "replace"], events)
+            self.assertEqual("new\n", target.read_text(encoding="utf-8"))
+
     def test_partial_write_failure_preserves_old_file_and_cleans_temp(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
