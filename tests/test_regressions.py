@@ -718,13 +718,14 @@ class TestExceptionHandling(TmpCase):
         from surgeon import semantic
         client = mock.Mock()
         client.generate.side_effect = OSError("local model unavailable")
-        skill = self.skill("demo")
+        skill = self.skill("demo", desc="Use when testing. analyze-sentinel")
         with self.assertLogs("surgeon.semantic", level="WARNING") as logs:
             self.assertEqual({}, semantic.analyze(client, [skill]))
         out = "\n".join(logs.output)
         self.assertIn("semantic analysis failed", out)
         self.assertIn("1 skill", out)
         self.assertIn("OSError", out)
+        self.assertNotIn("analyze-sentinel", out)
 
     def test_draft_description_logs_model_failure_before_none_fallback(self):
         """draft_description() must keep its None fallback for a local-model
@@ -732,13 +733,14 @@ class TestExceptionHandling(TmpCase):
         from surgeon import semantic
         client = mock.Mock()
         client.generate.side_effect = TimeoutError("timed out")
-        skill = self.skill("draft-me")
+        skill = self.skill("draft-me", "body draft-sentinel\n")
         with self.assertLogs("surgeon.semantic", level="WARNING") as logs:
             self.assertIsNone(semantic.draft_description(client, skill))
         out = "\n".join(logs.output)
         self.assertIn("description drafting failed", out)
         self.assertIn("draft-me", out)
         self.assertIn("TimeoutError", out)
+        self.assertNotIn("draft-sentinel", out)
 
     def test_condense_description_logs_model_failure_before_none_fallback(self):
         """condense_description() must keep its None fallback for malformed
@@ -747,11 +749,13 @@ class TestExceptionHandling(TmpCase):
         client = mock.Mock()
         client.generate.side_effect = json.JSONDecodeError("bad json", "doc", 0)
         with self.assertLogs("surgeon.semantic", level="WARNING") as logs:
-            self.assertIsNone(semantic.condense_description(client, "x" * 1100))
+            self.assertIsNone(semantic.condense_description(
+                client, "x" * 1083 + "condense-sentinel"))
         out = "\n".join(logs.output)
         self.assertIn("description condensation failed", out)
         self.assertIn("1100-character", out)
         self.assertIn("JSONDecodeError", out)
+        self.assertNotIn("condense-sentinel", out)
 
     def test_semantic_helpers_log_partial_http_failures(self):
         """A truncated local-model HTTP response is a partial network failure,
