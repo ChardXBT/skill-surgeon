@@ -6,11 +6,17 @@ just means the semantic checks are skipped - never a crash, never a cloud call.
 
 from __future__ import annotations
 
+import http.client
 import json
+import logging
 import re
 import urllib.request
 
 from .model import Skill
+
+logger = logging.getLogger(__name__)
+
+_MODEL_ERRORS = (OSError, UnicodeError, ValueError, http.client.HTTPException)
 
 DEFAULT_MODEL = "gemma4:e4b"
 DEFAULT_HOST = "http://localhost:11434"
@@ -116,7 +122,11 @@ def analyze(client: OllamaClient, skills: list[Skill]) -> dict:
     prompt = _ANALYZE_PROMPT.format(listing=listing)
     try:
         data = extract_json(client.generate(prompt))
-    except Exception:
+    except _MODEL_ERRORS as exc:
+        logger.warning(
+            "semantic analysis failed for %d skill(s); skipping semantic checks "
+            "(%s: %s)",
+            len(skills), type(exc).__name__, exc)
         return {}
     if not isinstance(data, dict):
         return {}
@@ -159,7 +169,10 @@ def draft_description(client: OllamaClient, skill: Skill) -> str | None:
     try:
         data = extract_json(client.generate(
             _DRAFT_PROMPT.format(name=skill.slug, body=skill.body[:1800])))
-    except Exception:
+    except _MODEL_ERRORS as exc:
+        logger.warning(
+            "description drafting failed for %s; leaving it unchanged (%s: %s)",
+            skill.slug, type(exc).__name__, exc)
         return None
     if isinstance(data, dict) and isinstance(data.get("description"), str):
         d = " ".join(data["description"].split())
@@ -176,7 +189,11 @@ description: {desc}"""
 def condense_description(client: OllamaClient, desc: str) -> str | None:
     try:
         data = extract_json(client.generate(_CONDENSE_PROMPT.format(desc=desc[:3000])))
-    except Exception:
+    except _MODEL_ERRORS as exc:
+        logger.warning(
+            "description condensation failed for %d-character description; "
+            "leaving it unchanged (%s: %s)",
+            len(desc), type(exc).__name__, exc)
         return None
     if isinstance(data, dict) and isinstance(data.get("description"), str):
         d = " ".join(data["description"].split())

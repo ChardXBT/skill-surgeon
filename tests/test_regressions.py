@@ -712,6 +712,88 @@ class TestExceptionHandling(TmpCase):
             self.assertEqual(0, cli.main(["rules"]))
         self.assertIn("S001", out.text)
 
+    def test_analyze_logs_model_failure_before_empty_fallback(self):
+        """analyze() discarded local-model failures, leaving operators with an
+        empty semantic pass and no evidence of why nothing was analyzed."""
+        from surgeon import semantic
+        client = mock.Mock()
+        client.generate.side_effect = OSError("local model unavailable")
+        skill = self.skill("demo", desc="Use when testing. analyze-sentinel")
+        with self.assertLogs("surgeon.semantic", level="WARNING") as logs:
+            self.assertEqual({}, semantic.analyze(client, [skill]))
+        out = "\n".join(logs.output)
+        self.assertIn("semantic analysis failed", out)
+        self.assertIn("1 skill", out)
+        self.assertIn("OSError", out)
+        self.assertNotIn("analyze-sentinel", out)
+
+    def test_draft_description_logs_model_failure_before_none_fallback(self):
+        """draft_description() must keep its None fallback for a local-model
+        failure while leaving enough context to diagnose the skipped draft."""
+        from surgeon import semantic
+        client = mock.Mock()
+        client.generate.side_effect = TimeoutError("timed out")
+        skill = self.skill("draft-me", "body draft-sentinel\n")
+        with self.assertLogs("surgeon.semantic", level="WARNING") as logs:
+            self.assertIsNone(semantic.draft_description(client, skill))
+        out = "\n".join(logs.output)
+        self.assertIn("description drafting failed", out)
+        self.assertIn("draft-me", out)
+        self.assertIn("TimeoutError", out)
+        self.assertNotIn("draft-sentinel", out)
+
+    def test_condense_description_logs_model_failure_before_none_fallback(self):
+        """condense_description() must keep its None fallback for malformed
+        local-model JSON while logging that the condensation was skipped."""
+        from surgeon import semantic
+        client = mock.Mock()
+        client.generate.side_effect = json.JSONDecodeError("bad json", "doc", 0)
+        with self.assertLogs("surgeon.semantic", level="WARNING") as logs:
+            self.assertIsNone(semantic.condense_description(
+                client, "x" * 1083 + "condense-sentinel"))
+        out = "\n".join(logs.output)
+        self.assertIn("description condensation failed", out)
+        self.assertIn("1100-character", out)
+        self.assertIn("JSONDecodeError", out)
+        self.assertNotIn("condense-sentinel", out)
+
+    def test_semantic_helpers_log_partial_http_failures(self):
+        """A truncated local-model HTTP response is a partial network failure,
+        not a successful empty analysis; each fallback must say what failed."""
+        import http.client
+        from surgeon import semantic
+        skill = self.skill("demo")
+        cases = (
+            ("semantic analysis", lambda c: semantic.analyze(c, [skill]), {}),
+            ("description drafting", lambda c: semantic.draft_description(c, skill), None),
+            ("description condensation",
+             lambda c: semantic.condense_description(c, "Use when testing."), None),
+        )
+        for operation, call, fallback in cases:
+            client = mock.Mock()
+            client.generate.side_effect = http.client.IncompleteRead(b'{"partial"')
+            with self.subTest(operation=operation), \
+                    self.assertLogs("surgeon.semantic", level="WARNING") as logs:
+                self.assertEqual(fallback, call(client))
+            self.assertIn(operation, "\n".join(logs.output))
+
+    def test_semantic_helpers_propagate_unexpected_client_errors(self):
+        """Operational local-model failures fall back with a log line, but an
+        unexpected defect in a client or parser must not be hidden."""
+        from surgeon import semantic
+        client = mock.Mock()
+        client.generate.side_effect = RuntimeError("client bug")
+        skill = self.skill("demo")
+        cases = (
+            lambda: semantic.analyze(client, [skill]),
+            lambda: semantic.draft_description(client, skill),
+            lambda: semantic.condense_description(client, "Use when testing."),
+        )
+        for call in cases:
+            with self.subTest(call=call):
+                with self.assertRaises(RuntimeError):
+                    call()
+
     def test_extract_json_expected_malformed_and_unicode_cases(self):
         """Malformed model output stays a None result while valid unicode JSON
         inside prose or a fence still extracts."""
