@@ -13,6 +13,7 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .atomic import atomic_write_text
 from .model import Finding, Report
 
 
@@ -38,7 +39,7 @@ def _signature_of(rule: str, skill: str, message: str) -> str:
 
 
 def save_baseline(path: Path, report: Report) -> None:
-    path.write_text(json.dumps({
+    atomic_write_text(path, json.dumps({
         "surgeon_baseline": 1,
         "saved": datetime.now(timezone.utc).isoformat(),
         "score": report.score(),
@@ -48,7 +49,7 @@ def save_baseline(path: Path, report: Report) -> None:
              "skill": f.skill, "message": f.message}
             for f in report.findings
         ],
-    }, indent=2), encoding="utf-8")
+    }, indent=2))
 
 
 def diff_baseline(baseline_path: Path, report: Report) -> dict:
