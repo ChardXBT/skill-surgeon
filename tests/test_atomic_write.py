@@ -1,0 +1,268 @@
+"""Regression tests for crash-safe state and JSON writes."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import stat
+import tempfile
+import threading
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+from surgeon import cli
+from surgeon.atomic import atomic_write_text
+from surgeon.baseline import save_baseline
+from surgeon.model import Report
+
+
+class _PartialThenFail:
+    """A NamedTemporaryFile stand-in whose first write persists half the payload."""
+
+    def __init__(self, wrapped):
+        self._wrapped = wrapped
+        self._failed = False
+
+    def write(self, data):
+        if not self._failed:
+            self._failed = True
+            self._wrapped.write(data[: max(1, len(data) // 2)])
+            self._wrapped.flush()
+            raise OSError("simulated crash after partial write")
+        return self._wrapped.write(data)
+
+    def __enter__(self):
+        self._wrapped.__enter__()
+        return self
+
+    def __exit__(self, *args):
+        return self._wrapped.__exit__(*args)
+
+    def __getattr__(self, name):
+        return getattr(self._wrapped, name)
+
+
+def _write_skill(root: Path) -> Path:
+    skill = root / "skills" / "demo"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text(
+        "---\n"
+        "name: demo\n"
+        "description: Use when testing atomic writes.\n"
+        "---\n"
+        "body\n",
+        encoding="utf-8")
+    return skill
+
+
+class TestAtomicWriteText(unittest.TestCase):
+    def test_round_trip_empty_unicode_and_large_writes(self):
+        cases = {
+            "empty": "",
+            "unicode": '{"snowman":"☃","accent":"café"}\n',
+            "large": "x" * 200_000,
+        }
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            control_dir = root / "control"
+            control_dir.mkdir()
+            for name, text in cases.items():
+                with self.subTest(name=name):
+                    target = root / f"{name}.txt"
+                    control = control_dir / f"{name}.txt"
+                    control.write_text(text, encoding="utf-8")
+                    atomic_write_text(target, text)
+                    self.assertEqual(text, target.read_text(encoding="utf-8"))
+                    self.assertEqual(control.read_bytes(), target.read_bytes())
+                    self.assertEqual([], [p for p in root.iterdir()
+                                          if p.name.startswith(".surgeon-")])
+                    target.unlink()
+
+    @unittest.skipIf(os.name == "nt", "Windows permission bits are not POSIX modes")
+    def test_existing_file_permissions_are_preserved(self):
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "state.json"
+            target.write_text("old\n", encoding="utf-8")
+            target.chmod(0o640)
+
+            atomic_write_text(target, "new\n")
+
+            self.assertEqual("new\n", target.read_text(encoding="utf-8"))
+            self.assertEqual(0o640, stat.S_IMODE(target.stat().st_mode))
+
+    def test_partial_write_failure_preserves_old_file_and_cleans_temp(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            target = root / "state.json"
+            old = '{"old": "state"}\n'
+            target.write_text(old, encoding="utf-8")
+            real_named_temp = tempfile.NamedTemporaryFile
+
+            def failing_tempfile(*args, **kwargs):
+                return _PartialThenFail(real_named_temp(*args, **kwargs))
+
+            with mock.patch("surgeon.atomic.tempfile.NamedTemporaryFile",
+                            side_effect=failing_tempfile):
+                with self.assertRaisesRegex(OSError, "simulated crash"):
+                    atomic_write_text(target, '{"new": "state"}\n')
+
+            self.assertEqual(old, target.read_text(encoding="utf-8"))
+            self.assertEqual(["state.json"], [p.name for p in root.iterdir()])
+
+    def test_replace_retries_permission_error_then_succeeds(self):
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "state.json"
+            real_replace = os.replace
+            calls = 0
+
+            def flaky_replace(src, dst):
+                nonlocal calls
+                calls += 1
+                if calls < 3:
+                    raise PermissionError("simulated Windows reader lock")
+                return real_replace(src, dst)
+
+            with mock.patch("surgeon.atomic.os.replace", side_effect=flaky_replace), \
+                    mock.patch("surgeon.atomic.time.sleep") as sleep:
+                atomic_write_text(target, "new\n")
+
+            self.assertEqual(3, calls)
+            self.assertEqual(2, sleep.call_count)
+            self.assertEqual("new\n", target.read_text(encoding="utf-8"))
+
+    def test_replace_permission_error_cleans_temp_and_raises(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            target = root / "state.json"
+            target.write_text("old\n", encoding="utf-8")
+
+            with mock.patch("surgeon.atomic.os.replace",
+                            side_effect=PermissionError("still locked")) as replace, \
+                    mock.patch("surgeon.atomic.time.sleep"):
+                with self.assertRaisesRegex(PermissionError, "still locked"):
+                    atomic_write_text(target, "new\n")
+
+            self.assertEqual(5, replace.call_count)
+            self.assertEqual("old\n", target.read_text(encoding="utf-8"))
+            self.assertEqual(["state.json"], [p.name for p in root.iterdir()])
+
+    def test_concurrent_readers_never_parse_a_partial_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "state.json"
+            padding = "x" * 4096
+            target.write_text(json.dumps({"version": 0, "padding": padding}),
+                              encoding="utf-8")
+            start = threading.Barrier(4)  # writer + three readers
+            done = threading.Event()
+            errors = []
+
+            def valid(obj):
+                return (isinstance(obj, dict)
+                        and isinstance(obj.get("version"), int)
+                        and obj.get("padding") == padding)
+
+            def reader():
+                start.wait()
+                while not done.is_set():
+                    try:
+                        obj = json.loads(target.read_text(encoding="utf-8"))
+                        if not valid(obj):
+                            errors.append(f"mismatched content: {obj!r}")
+                    except Exception as e:
+                        errors.append(f"reader saw invalid file: {e}")
+
+            def writer():
+                try:
+                    start.wait()
+                    for version in range(1, 80):
+                        atomic_write_text(
+                            target,
+                            json.dumps({"version": version, "padding": padding}))
+                except Exception as e:
+                    errors.append(f"writer failed: {e}")
+                finally:
+                    done.set()
+
+            readers = [threading.Thread(target=reader) for _ in range(3)]
+            write_thread = threading.Thread(target=writer)
+            for thread in readers + [write_thread]:
+                thread.start()
+            write_thread.join()
+            for thread in readers:
+                thread.join()
+
+            self.assertEqual([], errors)
+            self.assertEqual([target.name], [p.name for p in Path(td).iterdir()])
+
+
+class TestListedWriteSites(unittest.TestCase):
+    def test_listed_sites_write_through_atomic_helper_with_same_json_format(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            skill = _write_skill(root)
+            real_atomic_write = atomic_write_text
+
+            baseline_path = root / "baseline.json"
+            with mock.patch("surgeon.baseline.atomic_write_text",
+                            wraps=real_atomic_write) as baseline_spy:
+                save_baseline(baseline_path, Report())
+            self.assertEqual([str(baseline_path)],
+                             [str(c.args[0]) for c in baseline_spy.call_args_list])
+
+            plan = root / "plan.json"
+            plan.write_text(json.dumps({"fixes": []}), encoding="utf-8")
+            apply_log = root / "apply-log.md"
+            test_json = root / "test.json"
+            watch_json = root / "watch.json"
+            out = io.StringIO()
+            with redirect_stdout(out), mock.patch(
+                    "surgeon.cli.atomic_write_text",
+                    wraps=real_atomic_write) as cli_spy:
+                self.assertEqual(0, cli.main([
+                    "apply", "--plan", str(plan), "--all", "--log", str(apply_log)
+                ]))
+                self.assertEqual(0, cli.main([
+                    "test", str(skill), "--json", str(test_json)
+                ]))
+                self.assertEqual(0, cli.main([
+                    "watch", str(skill), "--json", str(watch_json)
+                ]))
+
+            self.assertEqual(
+                [str(apply_log), str(test_json), str(watch_json)],
+                [str(c.args[0]) for c in cli_spy.call_args_list])
+            self.assertEqual(
+                json.dumps({"run": False, "counts": {}, "results": []}, indent=2),
+                test_json.read_text(encoding="utf-8"))
+            self.assertEqual(
+                json.dumps({"results": []}, indent=2),
+                watch_json.read_text(encoding="utf-8"))
+            json.loads(baseline_path.read_text(encoding="utf-8"))
+            self.assertTrue(apply_log.read_text(encoding="utf-8").startswith(
+                "# Surgery log - "))
+
+    def test_mid_write_failure_in_baseline_write_preserves_old_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            target = root / "baseline.json"
+            old = '{"surgeon_baseline": 1, "findings": []}\n'
+            target.write_text(old, encoding="utf-8")
+            real_named_temp = tempfile.NamedTemporaryFile
+
+            def failing_tempfile(*args, **kwargs):
+                return _PartialThenFail(real_named_temp(*args, **kwargs))
+
+            with mock.patch("surgeon.atomic.tempfile.NamedTemporaryFile",
+                            side_effect=failing_tempfile):
+                with self.assertRaisesRegex(OSError, "simulated crash"):
+                    save_baseline(target, Report())
+
+            self.assertEqual(old, target.read_text(encoding="utf-8"))
+            self.assertEqual(["baseline.json"], [p.name for p in root.iterdir()])
+
+
+if __name__ == "__main__":
+    unittest.main()
