@@ -16,10 +16,14 @@ from .model import Skill
 
 logger = logging.getLogger(__name__)
 
-_MODEL_ERRORS = (OSError, UnicodeError, ValueError, http.client.HTTPException)
+_MODEL_ERRORS = (OSError, ValueError, http.client.HTTPException)
 
 DEFAULT_MODEL = "gemma4:e4b"
 DEFAULT_HOST = "http://localhost:11434"
+
+
+class ModelResponseError(ValueError):
+    """The model returned a valid JSON envelope with an invalid response."""
 
 
 class OllamaClient:
@@ -55,7 +59,10 @@ class OllamaClient:
         req = urllib.request.Request(f"{self.host}/api/generate", data=payload,
                                      headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=self.timeout) as r:
-            return json.loads(r.read()).get("response", "")
+            envelope = json.loads(r.read())
+        if not isinstance(envelope, dict) or not isinstance(envelope.get("response"), str):
+            raise ModelResponseError("model reply missing a text response")
+        return envelope["response"]
 
 
 def extract_json(text: str):
@@ -125,8 +132,8 @@ def analyze(client: OllamaClient, skills: list[Skill]) -> dict:
     except _MODEL_ERRORS as exc:
         logger.warning(
             "semantic analysis failed for %d skill(s); skipping semantic checks "
-            "(%s: %s)",
-            len(skills), type(exc).__name__, exc)
+            "(%s)",
+            len(skills), type(exc).__name__)
         return {}
     if not isinstance(data, dict):
         return {}
@@ -171,8 +178,8 @@ def draft_description(client: OllamaClient, skill: Skill) -> str | None:
             _DRAFT_PROMPT.format(name=skill.slug, body=skill.body[:1800])))
     except _MODEL_ERRORS as exc:
         logger.warning(
-            "description drafting failed for %s; leaving it unchanged (%s: %s)",
-            skill.slug, type(exc).__name__, exc)
+            "description drafting failed; leaving it unchanged (%s)",
+            type(exc).__name__)
         return None
     if isinstance(data, dict) and isinstance(data.get("description"), str):
         d = " ".join(data["description"].split())
@@ -192,8 +199,8 @@ def condense_description(client: OllamaClient, desc: str) -> str | None:
     except _MODEL_ERRORS as exc:
         logger.warning(
             "description condensation failed for %d-character description; "
-            "leaving it unchanged (%s: %s)",
-            len(desc), type(exc).__name__, exc)
+            "leaving it unchanged (%s)",
+            len(desc), type(exc).__name__)
         return None
     if isinstance(data, dict) and isinstance(data.get("description"), str):
         d = " ".join(data["description"].split())

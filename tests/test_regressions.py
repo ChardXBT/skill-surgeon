@@ -738,7 +738,7 @@ class TestExceptionHandling(TmpCase):
             self.assertIsNone(semantic.draft_description(client, skill))
         out = "\n".join(logs.output)
         self.assertIn("description drafting failed", out)
-        self.assertIn("draft-me", out)
+        self.assertNotIn("draft-me", out)
         self.assertIn("TimeoutError", out)
         self.assertNotIn("draft-sentinel", out)
 
@@ -776,6 +776,43 @@ class TestExceptionHandling(TmpCase):
                     self.assertLogs("surgeon.semantic", level="WARNING") as logs:
                 self.assertEqual(fallback, call(client))
             self.assertIn(operation, "\n".join(logs.output))
+
+    def test_semantic_failure_logs_do_not_echo_provider_text_or_local_skill_name(self):
+        from surgeon import semantic
+        skill = self.skill("synthetic-private-skill-id", desc="Use when testing model failures.")
+        calls = (
+            lambda c: semantic.analyze(c, [skill]),
+            lambda c: semantic.draft_description(c, skill),
+            lambda c: semantic.condense_description(c, "synthetic-description"),
+        )
+        for call in calls:
+            client = mock.Mock()
+            client.generate.side_effect = OSError("synthetic-private-provider-context")
+            with self.subTest(call=call), self.assertLogs("surgeon.semantic", "WARNING") as logs:
+                call(client)
+            self.assertEqual(len(logs.output), 1)
+            self.assertIn("OSError", logs.output[0])
+            self.assertNotIn("synthetic-private", logs.output[0])
+            self.assertNotIn("synthetic-description", logs.output[0])
+
+    def test_malformed_provider_envelopes_log_safely_and_keep_fallbacks(self):
+        from surgeon import semantic
+        skill = self.skill("fixture")
+        calls = (
+            (lambda c: semantic.analyze(c, [skill]), {}),
+            (lambda c: semantic.draft_description(c, skill), None),
+            (lambda c: semantic.condense_description(c, "fixture"), None),
+        )
+        for raw in (b"[]", b'{"response":null}', b'{"response":42}',
+                    b'{"error":"synthetic-private-provider-context"}'):
+            for call, fallback in calls:
+                client = semantic.OllamaClient()
+                with self.subTest(raw=raw, call=call), \
+                        mock.patch("surgeon.semantic.urllib.request.urlopen", return_value=io.BytesIO(raw)), \
+                        self.assertLogs("surgeon.semantic", "WARNING") as logs:
+                    self.assertEqual(call(client), fallback)
+                self.assertIn("ModelResponseError", logs.output[0])
+                self.assertNotIn("synthetic-private", logs.output[0])
 
     def test_semantic_helpers_propagate_unexpected_client_errors(self):
         """Operational local-model failures fall back with a log line, but an
