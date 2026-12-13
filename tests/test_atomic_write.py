@@ -286,5 +286,77 @@ class TestListedWriteSites(unittest.TestCase):
             self.assertEqual(["baseline.json"], [p.name for p in root.iterdir()])
 
 
+class TestAtomicOutputCompatibility(unittest.TestCase):
+    def test_existing_output_symlink_keeps_pointing_at_replaced_referent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            target = parent / "real.json"
+            link = parent / "alias.json"
+            target.write_text("old", encoding="utf-8")
+            try:
+                link.symlink_to(target.name)
+            except (NotImplementedError, OSError) as exc:
+                self.skipTest(f"symlink creation unavailable: {exc}")
+
+            atomic_write_text(link, "new")
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(target.read_bytes(), b"new")
+            self.assertEqual(link.read_bytes(), b"new")
+            self.assertEqual(set(parent.iterdir()), {target, link})
+
+    def test_failed_cleanup_keeps_original_write_error_visible(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            target = parent / "existing.json"
+            target.write_text("old", encoding="utf-8")
+
+            with mock.patch("surgeon.atomic.os.fsync", side_effect=OSError("original write failure")), \
+                    mock.patch("surgeon.atomic.Path.unlink", side_effect=PermissionError("cleanup failed")):
+                with self.assertRaisesRegex(OSError, "original write failure") as error:
+                    atomic_write_text(target, "new")
+
+            self.assertIsInstance(error.exception.__cause__, PermissionError)
+            self.assertEqual(target.read_bytes(), b"old")
+            leftovers = list(parent.glob(".surgeon-*.tmp"))
+            self.assertEqual(len(leftovers), 1)
+            leftovers[0].unlink()
+
+
+    def test_windows_cleanup_only_clears_attributes_on_its_temporary_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            target = parent / "existing.json"
+            target.write_text("old", encoding="utf-8")
+            real_unlink = Path.unlink
+            real_chmod = Path.chmod
+            remove_attempts = []
+            attribute_changes = []
+
+            def remove(path):
+                self.assertNotEqual(path, target)
+                remove_attempts.append(path)
+                if len(remove_attempts) == 1:
+                    raise PermissionError("simulated read-only temp")
+                real_unlink(path)
+
+            def chmod(path, mode):
+                attribute_changes.append((path, mode))
+                real_chmod(path, mode)
+
+            with mock.patch("surgeon.atomic._WINDOWS", True), \
+                    mock.patch("surgeon.atomic.os.replace", side_effect=PermissionError("destination busy")), \
+                    mock.patch("surgeon.atomic.time.sleep"), \
+                    mock.patch.object(Path, "unlink", new=remove), \
+                    mock.patch.object(Path, "chmod", new=chmod):
+                with self.assertRaisesRegex(PermissionError, "destination busy"):
+                    atomic_write_text(target, "new")
+
+            self.assertEqual(len(remove_attempts), 2)
+            self.assertEqual(remove_attempts[0], remove_attempts[1])
+            self.assertEqual(attribute_changes, [(remove_attempts[0], stat.S_IREAD | stat.S_IWRITE)])
+            self.assertEqual(target.read_bytes(), b"old")
+            self.assertEqual(set(parent.iterdir()), {target})
+
+
 if __name__ == "__main__":
     unittest.main()
