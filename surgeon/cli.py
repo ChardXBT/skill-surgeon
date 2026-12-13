@@ -11,6 +11,7 @@ from pathlib import Path
 
 from . import __version__
 from .adopt import adopt_all
+from .atomic import atomic_write_text
 from .baseline import diff_baseline, save_baseline
 from .coverage import coverage
 from .discover import discover
@@ -263,7 +264,7 @@ def cmd_apply(args) -> int:
     if unknown:
         print(f"  unknown fix id(s): {', '.join(unknown)}")
     log_path = Path(args.log)
-    log_path.write_text("\n".join(log) + "\n", encoding="utf-8")
+    atomic_write_text(log_path, "\n".join(log) + "\n")
     print(f"{applied} applied, {failed} failed, {len(skipped)} skipped -> {log_path}")
     return 1 if failed else (3 if unknown else 0)
 
@@ -377,12 +378,12 @@ def cmd_test(args) -> int:
         return 3
     rep = smoke_test(skills, env, run=args.run)
     if args.json:
-        Path(args.json).write_text(json.dumps({
+        atomic_write_text(Path(args.json), json.dumps({
             "run": bool(args.run), "counts": rep.counts(),
             "results": [{"skill": r.skill, "line": r.line, "command": r.command,
                          "status": r.status, "detail": r.detail}
                         for r in rep.results],
-        }, indent=2), encoding="utf-8")
+        }, indent=2))
     mode = "live execution" if args.run else "static (pass --run to execute)"
     print(f"\n  SMOKE TEST - do the documented commands work? [{mode}]")
     print(c(f"  {env_describe(env)}", "dim"))
@@ -422,12 +423,12 @@ def cmd_watch(args) -> int:
         return 3
     results = watch_all(skills)
     if args.json:
-        Path(args.json).write_text(json.dumps({
+        atomic_write_text(Path(args.json), json.dumps({
             "results": [{"skill": r.skill, "workspace": str(r.workspace),
                          "status": r.status, "detail": r.detail,
                          "changed_refs": r.changed_refs}
                         for r in results],
-        }, indent=2), encoding="utf-8")
+        }, indent=2))
     print(f"\n  WATCH - workspace drift")
     _vendored_note(skipped)
     if not results:
