@@ -820,12 +820,12 @@ class TestExceptionHandling(TmpCase):
         coerced onto the wrong skill."""
         from surgeon import semantic
         skills = [self.skill("alpha"), self.skill("beta")]
-        for bad in (-1, 0.9, True, float("inf")):
+        for bad in ("-1", "0.9", "true", "1e999"):
             client = mock.Mock()
-            client.generate.return_value = json.dumps({
-                "collisions": [{"a": bad, "b": 1, "reason": "overlap"}],
-                "descriptions": [{"idx": bad, "quality": 2}],
-            })
+            client.generate.return_value = (
+                '{"collisions":[{"a":' + bad + ',"b":1,"reason":"overlap"}],'
+                '"descriptions":[{"idx":' + bad + ',"quality":2}]}'
+            )
             with self.subTest(bad=bad):
                 out = semantic.analyze(client, skills)
                 self.assertEqual([], out["collisions"])
