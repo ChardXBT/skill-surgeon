@@ -140,19 +140,32 @@ def analyze(client: OllamaClient, skills: list[Skill]) -> dict:
 
     def _name(x):
         try:
-            return skills[int(x)].slug
-        except (ValueError, TypeError, IndexError):
+            if isinstance(x, bool):
+                return None
+            if isinstance(x, float) and not x.is_integer():
+                return None
+            idx = int(x)
+            if idx < 0:
+                return None
+            return skills[idx].slug
+        except (ValueError, TypeError, IndexError, OverflowError):
             return None
 
     out = {"collisions": [], "descriptions": []}
-    for col in data.get("collisions") or []:
+    collisions = data.get("collisions") or []
+    descriptions = data.get("descriptions") or []
+    if not isinstance(collisions, list):
+        collisions = []
+    if not isinstance(descriptions, list):
+        descriptions = []
+    for col in collisions:
         if not isinstance(col, dict):
             continue
         a, b = _name(col.get("a")), _name(col.get("b"))
         if a and b and a != b:
             col["a"], col["b"] = a, b
             out["collisions"].append(col)
-    for d in data.get("descriptions") or []:
+    for d in descriptions:
         if not isinstance(d, dict):
             continue
         nm = _name(d.get("idx", d.get("name")))

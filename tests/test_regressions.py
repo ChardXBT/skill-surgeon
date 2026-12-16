@@ -814,6 +814,50 @@ class TestExceptionHandling(TmpCase):
                 self.assertIn("ModelResponseError", logs.output[0])
                 self.assertNotIn("synthetic-private", logs.output[0])
 
+    def test_analyze_rejects_malformed_numeric_model_indexes(self):
+        """Negative, fractional, boolean or overflowing model indexes are
+        malformed output: they must be ignored, not crash the scan or be
+        coerced onto the wrong skill."""
+        from surgeon import semantic
+        skills = [self.skill("alpha"), self.skill("beta")]
+        for bad in (-1, 0.9, True, float("inf")):
+            client = mock.Mock()
+            client.generate.return_value = json.dumps({
+                "collisions": [{"a": bad, "b": 1, "reason": "overlap"}],
+                "descriptions": [{"idx": bad, "quality": 2}],
+            })
+            with self.subTest(bad=bad):
+                out = semantic.analyze(client, skills)
+                self.assertEqual([], out["collisions"])
+                self.assertEqual([], out["descriptions"])
+
+    def test_analyze_ignores_non_list_model_sections(self):
+        """A malformed model object with scalar result sections must degrade
+        to no semantic results instead of crashing the scan."""
+        from surgeon import semantic
+        client = mock.Mock()
+        client.generate.return_value = json.dumps({
+            "collisions": 1,
+            "descriptions": {"idx": 0},
+        })
+        out = semantic.analyze(client, [self.skill("alpha")])
+        self.assertEqual({"collisions": [], "descriptions": []}, out)
+
+    def test_analyze_maps_integral_model_indexes_in_any_order(self):
+        """Valid numeric indexes still map back to their original skills even
+        when the model returns them out of order or as integral floats."""
+        from surgeon import semantic
+        skills = [self.skill("alpha"), self.skill("beta")]
+        client = mock.Mock()
+        client.generate.return_value = json.dumps({
+            "collisions": [{"a": 1, "b": 0.0, "reason": "overlap"}],
+            "descriptions": [{"idx": 0, "quality": 2}],
+        })
+        out = semantic.analyze(client, skills)
+        self.assertEqual("beta", out["collisions"][0]["a"])
+        self.assertEqual("alpha", out["collisions"][0]["b"])
+        self.assertEqual("alpha", out["descriptions"][0]["name"])
+
     def test_semantic_helpers_propagate_unexpected_client_errors(self):
         """Operational local-model failures fall back with a log line, but an
         unexpected defect in a client or parser must not be hidden."""
