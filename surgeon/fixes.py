@@ -7,15 +7,19 @@ it is mechanical and the operator reviews a precise diff - never a vague idea.
 from __future__ import annotations
 
 import json
+import logging
+import os
 import re
 from collections import Counter
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from .frontmatter import description_block
 from .model import Finding, Fix, Skill
 from .rules_structural import (DATE_SUFFIX_RE, DENYLIST_CONTEXT_RE,  # noqa: F401
                                NAME_RE, closest_existing, in_denylist_context)
 from .semantic import OllamaClient, condense_description, draft_description
+
+logger = logging.getLogger(__name__)
 
 _ctr = [0]
 
@@ -208,11 +212,33 @@ def fixes_for_findings(skills: list[Skill], findings: list[Finding],
             m = re.search(r"`([^`]+)`", f.message)
             if m:
                 frag = m.group(1).rstrip("\\/")
-                p = Path(frag)
-                try:
-                    rel = p.resolve().relative_to(s.dir.resolve())
+                is_win_abs = bool(re.match(r"^[A-Za-z]:[\\/]", frag))
+                is_posix_abs = frag.startswith("/")
+                foreign_abs = (
+                    (is_win_abs and os.name != "nt")
+                    or (is_posix_abs and os.name == "nt")
+                )
+                p = PureWindowsPath(frag) if (is_win_abs and os.name != "nt") else (
+                    PurePosixPath(frag) if (is_posix_abs and os.name == "nt") else Path(frag)
+                )
+                rel = None
+                resolution_failed = False
+                if not foreign_abs:
+                    try:
+                        resolved_target = p.resolve()
+                        resolved_dir = s.dir.resolve()
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        logger.warning("S008 path resolution failed (%s)", type(exc).__name__)
+                        resolution_failed = True
+                    else:
+                        try:
+                            rel = resolved_target.relative_to(resolved_dir)
+                        except ValueError:
+                            # Routine out-of-tree path: fall back to ~/ or placeholder.
+                            rel = None
+                if rel is not None:
                     newref = str(rel).replace("\\", "/")
-                except Exception:
+                else:
                     parts = p.parts
                     anchor = next((i for i, x in enumerate(parts)
                                    if x.lower() in ("users", "home")), None)
@@ -220,13 +246,20 @@ def fixes_for_findings(skills: list[Skill], findings: list[Finding],
                         if anchor is not None and len(parts) > anchor + 2 \
                         else f"<path-to-{p.name}>"
                 deny = _denylist_context(s, f.line)
+                review_only = deny or resolution_failed
+                notes = []
+                if resolution_failed:
+                    notes.append("path resolution failed, verify")
+                if deny:
+                    notes.append("may be an intentional denylist literal, verify")
+                rationale = f"portable replacement for machine-specific path `{frag}`"
+                if notes:
+                    rationale += " - " + "; ".join(notes)
                 fixes.append(Fix(
                     id=_id(), skill=s.slug, rule="S008", kind="replace_text",
                     file=str(s.path), find=frag, replace=newref,
-                    rationale=f"portable replacement for machine-specific path `{frag}`"
-                              + (" - may be an intentional denylist literal, verify"
-                                 if deny else ""),
-                    auto=not deny, confidence="review" if deny else "safe"))
+                    rationale=rationale,
+                    auto=not review_only, confidence="review" if review_only else "safe"))
 
         elif f.rule == "S010":  # secret -> redact (literal never enters the report)
             from .rules_structural import SECRET_PATTERNS, PLACEHOLDER_HINTS
