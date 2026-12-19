@@ -886,6 +886,103 @@ class TestExceptionHandling(TmpCase):
         self.assertEqual({"x": 1}, semantic.extract_json('prefix {"x": 1} suffix'))
         self.assertEqual([1], semantic.extract_json('```json\n[1]\n```'))
 
+    def test_s008_path_resolution_error_logs_sanitized_warning_and_is_review_only(self):
+        from surgeon import fixes
+        skill = self.skill("secret-skill-name")
+        frag = str(skill.dir / "references" / "guide.md")
+        finding = Finding("S008", "warn", skill.slug, skill.path,
+                          f"hardcoded path `{frag}`", line=1, fixable=True)
+        real_resolve = Path.resolve
+
+        def fail_target(path, *args, **kwargs):
+            if str(path) == frag:
+                raise PermissionError("private-os-diagnostic")
+            return real_resolve(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "resolve", fail_target), \
+                self.assertLogs("surgeon.fixes", "WARNING") as logs:
+            out = fixes.fixes_for_findings([skill], [finding], None)
+
+        self.assertEqual(1, len(out))
+        self.assertFalse(out[0].auto)
+        self.assertEqual("review", out[0].confidence)
+        self.assertIn("path resolution failed", out[0].rationale)
+        joined = "\n".join(logs.output)
+        self.assertIn("S008 path resolution failed (PermissionError)", joined)
+        self.assertNotIn("private-os-diagnostic", joined)
+        self.assertNotIn("secret-skill-name", joined)
+        self.assertNotIn(frag, joined)
+
+    def test_s008_symlink_loop_runtime_error_is_logged_and_review_only(self):
+        from surgeon import fixes
+        skill = self.skill("loop-skill")
+        frag = str(skill.dir / "loop.md")
+        finding = Finding("S008", "warn", skill.slug, skill.path,
+                          f"hardcoded path `{frag}`", line=1, fixable=True)
+        real_resolve = Path.resolve
+
+        def loop_target(path, *args, **kwargs):
+            if str(path) == frag:
+                raise RuntimeError("Symlink loop from private/path")
+            return real_resolve(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "resolve", loop_target), \
+                self.assertLogs("surgeon.fixes", "WARNING") as logs:
+            out = fixes.fixes_for_findings([skill], [finding], None)
+
+        self.assertEqual(1, len(out))
+        self.assertFalse(out[0].auto)
+        self.assertEqual("review", out[0].confidence)
+        self.assertIn("RuntimeError", logs.output[0])
+        self.assertNotIn("private/path", logs.output[0])
+
+    def test_s008_out_of_tree_and_foreign_paths_stay_clean_without_warning(self):
+        from surgeon import fixes
+        skill = self.skill("demo")
+        foreign = "/home/alice/references/guide.md" if os.name == "nt" else r"C:\Users\alice\references\guide.md"
+        out_of_tree = str(self.root / "outside-café.md")
+        non_home = r"Z:\opt\outside-café.md" if os.name == "nt" else "/opt/outside-café.md"
+        expected_out = "~/" + "/".join(Path(out_of_tree).parts[
+            next(i for i, x in enumerate(Path(out_of_tree).parts) if x.lower() in ("users", "home")) + 2:
+        ]) if any(x.lower() in ("users", "home") for x in Path(out_of_tree).parts) else "<path-to-outside-café.md>"
+        for frag, expected in (
+            (foreign, "~/references/guide.md"),
+            (out_of_tree, expected_out),
+            (non_home, "<path-to-outside-café.md>"),
+        ):
+            finding = Finding("S008", "warn", skill.slug, skill.path,
+                              f"hardcoded path `{frag}`", line=1, fixable=True)
+            with self.subTest(frag=frag):
+                with self.assertNoLogs("surgeon.fixes", "WARNING"):
+                    out = fixes.fixes_for_findings([skill], [finding], None)
+                self.assertEqual(1, len(out))
+                self.assertEqual(expected, out[0].replace)
+                self.assertTrue(out[0].auto)
+                self.assertEqual("safe", out[0].confidence)
+
+    def test_s008_in_tree_path_still_rewrites_relative(self):
+        from surgeon import fixes
+        skill = self.skill("demo")
+        ref = skill.dir / "references" / "note.md"
+        ref.parent.mkdir(parents=True, exist_ok=True)
+        ref.write_text("hi\n", encoding="utf-8")
+        finding = Finding("S008", "warn", skill.slug, skill.path,
+                          f"hardcoded path `{ref}`", line=1, fixable=True)
+        with self.assertNoLogs("surgeon.fixes", "WARNING"):
+            out = fixes.fixes_for_findings([skill], [finding], None)
+        self.assertEqual(1, len(out))
+        self.assertEqual("references/note.md", out[0].replace)
+        self.assertTrue(out[0].auto)
+
+    def test_s008_propagates_unexpected_non_path_error(self):
+        from surgeon import fixes
+        skill = self.skill("demo")
+        finding = Finding("S008", "warn", skill.slug, skill.path,
+                          f"hardcoded path `{skill.dir / 'a.md'}`", line=1, fixable=True)
+        with mock.patch.object(Path, "resolve", side_effect=TypeError("bug")):
+            with self.assertRaises(TypeError):
+                fixes.fixes_for_findings([skill], [finding], None)
+
 
 # --- implicit state machines (audit: IMPLICIT-STATE-MACHINES.md) --------------
 
