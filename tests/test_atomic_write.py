@@ -8,6 +8,7 @@ import os
 import stat
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -193,21 +194,41 @@ class TestAtomicWriteText(unittest.TestCase):
                         obj = json.loads(target.read_text(encoding="utf-8"))
                         if not valid(obj):
                             errors.append(f"mismatched content: {obj!r}")
+                    except PermissionError:
+                        # On Windows NTFS, opening the target during an active
+                        # os.replace() can raise a sharing PermissionError
+                        # instead of yielding partial bytes.
+                        if os.name != "nt":
+                            errors.append("reader hit unexpected PermissionError")
                     except Exception as e:
                         errors.append(f"reader saw invalid file: {e}")
 
             def writer():
                 try:
                     start.wait()
+                    deadline = time.monotonic() + 2.0
                     for version in range(1, 80):
-                        atomic_write_text(
-                            target,
-                            json.dumps({"version": version, "padding": padding}))
+                        if os.name == "nt" and writer_permission_errors and time.monotonic() >= deadline:
+                            break
+                        try:
+                            atomic_write_text(
+                                target,
+                                json.dumps({"version": version, "padding": padding}))
+                        except PermissionError:
+                            # On Windows, Python's open() omits FILE_SHARE_DELETE,
+                            # so tight-loop concurrent readers can hold the target
+                            # open across all replace retries. That must remain an
+                            # explicit PermissionError without corrupting the target
+                            # or leaking temp files.
+                            if os.name != "nt":
+                                raise
+                            writer_permission_errors.append(version)
                 except Exception as e:
                     errors.append(f"writer failed: {e}")
                 finally:
                     done.set()
 
+            writer_permission_errors = []
             readers = [threading.Thread(target=reader) for _ in range(3)]
             write_thread = threading.Thread(target=writer)
             for thread in readers + [write_thread]:
@@ -217,7 +238,63 @@ class TestAtomicWriteText(unittest.TestCase):
                 thread.join()
 
             self.assertEqual([], errors)
+            final_obj = json.loads(target.read_text(encoding="utf-8"))
+            self.assertTrue(valid(final_obj), f"final file invalid: {final_obj!r}")
             self.assertEqual([target.name], [p.name for p in Path(td).iterdir()])
+
+    def test_replace_retries_past_real_concurrent_reader_lock(self):
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "state.json"
+            target.write_text("old\n", encoding="utf-8")
+            reader_open = threading.Event()
+
+            def brief_reader():
+                with target.open("r", encoding="utf-8") as fh:
+                    reader_open.set()
+                    time.sleep(0.08)
+                    return fh.read()
+
+            reader_thread = threading.Thread(target=brief_reader)
+            reader_thread.start()
+            self.assertTrue(reader_open.wait(timeout=2.0))
+            try:
+                atomic_write_text(target, "new\n")
+            finally:
+                reader_thread.join()
+
+            self.assertEqual("new\n", target.read_text(encoding="utf-8"))
+            self.assertEqual([target.name], [p.name for p in Path(td).iterdir()])
+
+    @unittest.skipUnless(os.name == "nt", "Windows native read-only file unlink behavior")
+    def test_windows_native_readonly_temp_cleanup_preserves_target(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            target = root / "state.json"
+            target.write_text("old\n", encoding="utf-8")
+            real_named_temp = tempfile.NamedTemporaryFile
+            created_temps = []
+
+            def readonly_temp(*args, **kwargs):
+                tmp = real_named_temp(*args, **kwargs)
+                created_temps.append(Path(tmp.name))
+                return tmp
+
+            def mark_readonly_then_fail(src, dst):
+                Path(src).chmod(stat.S_IREAD)
+                raise PermissionError("simulated locked target")
+
+            with mock.patch("surgeon.atomic.tempfile.NamedTemporaryFile",
+                            side_effect=readonly_temp), \
+                    mock.patch("surgeon.atomic.os.replace",
+                               side_effect=mark_readonly_then_fail), \
+                    mock.patch("surgeon.atomic.time.sleep"):
+                with self.assertRaisesRegex(PermissionError, "simulated locked target"):
+                    atomic_write_text(target, "new\n")
+
+            self.assertEqual(1, len(created_temps))
+            self.assertFalse(created_temps[0].exists())
+            self.assertEqual("old\n", target.read_text(encoding="utf-8"))
+            self.assertEqual(["state.json"], [p.name for p in root.iterdir()])
 
 
 class TestListedWriteSites(unittest.TestCase):
