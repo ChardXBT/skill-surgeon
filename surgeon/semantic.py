@@ -6,14 +6,24 @@ just means the semantic checks are skipped - never a crash, never a cloud call.
 
 from __future__ import annotations
 
+import http.client
 import json
+import logging
 import re
 import urllib.request
 
 from .model import Skill
 
+logger = logging.getLogger(__name__)
+
+_MODEL_ERRORS = (OSError, ValueError, http.client.HTTPException)
+
 DEFAULT_MODEL = "gemma4:e4b"
 DEFAULT_HOST = "http://localhost:11434"
+
+
+class ModelResponseError(ValueError):
+    """The model returned a valid JSON envelope with an invalid response."""
 
 
 class OllamaClient:
@@ -49,7 +59,10 @@ class OllamaClient:
         req = urllib.request.Request(f"{self.host}/api/generate", data=payload,
                                      headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=self.timeout) as r:
-            return json.loads(r.read()).get("response", "")
+            envelope = json.loads(r.read())
+        if not isinstance(envelope, dict) or not isinstance(envelope.get("response"), str):
+            raise ModelResponseError("model reply missing a text response")
+        return envelope["response"]
 
 
 def extract_json(text: str):
@@ -116,26 +129,43 @@ def analyze(client: OllamaClient, skills: list[Skill]) -> dict:
     prompt = _ANALYZE_PROMPT.format(listing=listing)
     try:
         data = extract_json(client.generate(prompt))
-    except Exception:
+    except _MODEL_ERRORS as exc:
+        logger.warning(
+            "semantic analysis failed for %d skill(s); skipping semantic checks "
+            "(%s)",
+            len(skills), type(exc).__name__)
         return {}
     if not isinstance(data, dict):
         return {}
 
     def _name(x):
         try:
-            return skills[int(x)].slug
-        except (ValueError, TypeError, IndexError):
+            if isinstance(x, bool):
+                return None
+            if isinstance(x, float) and not x.is_integer():
+                return None
+            idx = int(x)
+            if idx < 0:
+                return None
+            return skills[idx].slug
+        except (ValueError, TypeError, IndexError, OverflowError):
             return None
 
     out = {"collisions": [], "descriptions": []}
-    for col in data.get("collisions") or []:
+    collisions = data.get("collisions") or []
+    descriptions = data.get("descriptions") or []
+    if not isinstance(collisions, list):
+        collisions = []
+    if not isinstance(descriptions, list):
+        descriptions = []
+    for col in collisions:
         if not isinstance(col, dict):
             continue
         a, b = _name(col.get("a")), _name(col.get("b"))
         if a and b and a != b:
             col["a"], col["b"] = a, b
             out["collisions"].append(col)
-    for d in data.get("descriptions") or []:
+    for d in descriptions:
         if not isinstance(d, dict):
             continue
         nm = _name(d.get("idx", d.get("name")))
@@ -159,7 +189,10 @@ def draft_description(client: OllamaClient, skill: Skill) -> str | None:
     try:
         data = extract_json(client.generate(
             _DRAFT_PROMPT.format(name=skill.slug, body=skill.body[:1800])))
-    except Exception:
+    except _MODEL_ERRORS as exc:
+        logger.warning(
+            "description drafting failed; leaving it unchanged (%s)",
+            type(exc).__name__)
         return None
     if isinstance(data, dict) and isinstance(data.get("description"), str):
         d = " ".join(data["description"].split())
@@ -176,7 +209,11 @@ description: {desc}"""
 def condense_description(client: OllamaClient, desc: str) -> str | None:
     try:
         data = extract_json(client.generate(_CONDENSE_PROMPT.format(desc=desc[:3000])))
-    except Exception:
+    except _MODEL_ERRORS as exc:
+        logger.warning(
+            "description condensation failed for %d-character description; "
+            "leaving it unchanged (%s)",
+            len(desc), type(exc).__name__)
         return None
     if isinstance(data, dict) and isinstance(data.get("description"), str):
         d = " ".join(data["description"].split())
