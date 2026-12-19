@@ -102,22 +102,22 @@ def cmd_scan(args) -> int:
         print(render_terminal(report, roots))
 
     plan_path = Path(args.plan)
-    plan_path.write_text(json.dumps(
+    atomic_write_text(plan_path, json.dumps(
         {"generated": datetime.now(timezone.utc).isoformat(), "fixes": [f.to_dict() for f in fixes]},
-        indent=2), encoding="utf-8")
+        indent=2))
     if fixes:
         print(c(f"  {len(fixes)} proposed fixes written to {plan_path}", "dim"))
         print(c("  review: `surgeon fix` (interactive) or `surgeon apply --ids F-001,F-002`", "dim"))
     if args.md:
-        Path(args.md).write_text(render_markdown(report, roots), encoding="utf-8")
+        atomic_write_text(Path(args.md), render_markdown(report, roots))
         print(c(f"  markdown report: {args.md}", "dim"))
     if args.json:
-        Path(args.json).write_text(json.dumps({
+        atomic_write_text(Path(args.json), json.dumps({
             "score": report.score(), "counts": report.counts(),
             "findings": [{"rule": f.rule, "severity": f.severity, "skill": f.skill,
                           "message": f.message, "file": str(f.file), "line": f.line}
                          for f in report.findings],
-        }, indent=2), encoding="utf-8")
+        }, indent=2))
     if getattr(args, "save_baseline", ""):
         # diff re-scans structurally only - snapshot only structural findings
         # or every semantic finding reads as "resolved" next run
@@ -205,7 +205,7 @@ def cmd_fix(args) -> int:
             print(f"  - {fx.id} {fx.skill}: {fx.rationale[:140]}")
             log.append(f"- {fx.id} **{fx.skill}** ({fx.rule}) - manual: {fx.rationale}")
 
-    Path(args.log).write_text("\n".join(log) + "\n", encoding="utf-8")
+    atomic_write_text(Path(args.log), "\n".join(log) + "\n")
     print(c(f"\n{applied} fix(es) applied · {args.log} written", "bold"))
 
     if applied:
@@ -360,9 +360,9 @@ def cmd_tailor(args) -> int:
         print(c("  every skill fits this environment", "ok"))
     _renumber(fixes)
     plan = Path(args.plan)
-    plan.write_text(json.dumps(
+    atomic_write_text(plan, json.dumps(
         {"generated": datetime.now(timezone.utc).isoformat(),
-         "fixes": [f.to_dict() for f in fixes]}, indent=2), encoding="utf-8")
+         "fixes": [f.to_dict() for f in fixes]}, indent=2))
     if fixes:
         print(c(f"\n  {len(fixes)} rewrites proposed -> {plan} "
                 f"(apply with `surgeon apply --plan {plan} --ids ...`)", "dim"))
@@ -466,14 +466,14 @@ def cmd_coverage(args) -> int:
             client = None
     rep = coverage(skills, client)
     if args.json:
-        Path(args.json).write_text(json.dumps({
+        atomic_write_text(Path(args.json), json.dumps({
             "skills": len(skills), "embed": rep.embed_note,
             "no_trigger": rep.no_trigger,
             "no_trigger_nested": rep.no_trigger_nested,
             "similar_pairs": [{"a": a, "b": b, "score": j}
                               for a, b, j in rep.similar_pairs],
             "uncovered": rep.uncovered,
-        }, indent=2), encoding="utf-8")
+        }, indent=2))
     print(f"\n  COVERAGE - routing map for {len(skills)} skills")
     _vendored_note(skipped)
     print("")

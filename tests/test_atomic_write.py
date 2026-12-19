@@ -435,5 +435,109 @@ class TestAtomicOutputCompatibility(unittest.TestCase):
             self.assertEqual(set(parent.iterdir()), {target})
 
 
+class TestRemainingCliAtomicWrites(unittest.TestCase):
+    @staticmethod
+    def _write_fixable_skill(root: Path) -> Path:
+        skill = root / "skills" / "demo-dir"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text(
+            "---\n"
+            "name: wrong-name\n"
+            "description: Use when testing atomic writes.\n"
+            "---\n"
+            "body\n",
+            encoding="utf-8")
+        return skill
+
+    def test_remaining_cli_outputs_route_through_atomic_helper(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            skill = self._write_fixable_skill(root)
+            real_atomic = atomic_write_text
+            scan_plan = root / "scan-plan.json"
+            scan_md = root / "scan.md"
+            scan_json = root / "scan.json"
+            fix_log = root / "fix-log.md"
+            tailor_plan = root / "tailor-plan.json"
+            cov_json = root / "coverage.json"
+            out = io.StringIO()
+            with redirect_stdout(out), \
+                    mock.patch("surgeon.cli.atomic_write_text", wraps=real_atomic) as spy, \
+                    mock.patch("builtins.input", return_value="q"):
+                self.assertEqual(0, cli.main([
+                    "scan", str(skill), "--no-semantic", "--ci",
+                    "--plan", str(scan_plan), "--md", str(scan_md), "--json", str(scan_json),
+                ]))
+                self.assertEqual(0, cli.main([
+                    "fix", str(skill), "--no-semantic", "--log", str(fix_log),
+                ]))
+                self.assertIn(cli.main([
+                    "tailor", str(skill), "--plan", str(tailor_plan),
+                ]), (0, 1))
+                self.assertEqual(0, cli.main([
+                    "coverage", str(skill), "--no-semantic", "--json", str(cov_json),
+                ]))
+
+            written = [str(c.args[0]) for c in spy.call_args_list]
+            self.assertEqual([
+                str(scan_plan), str(scan_md), str(scan_json),
+                str(fix_log), str(tailor_plan), str(cov_json),
+            ], written)
+            for p in (scan_plan, scan_json, tailor_plan, cov_json):
+                json.loads(p.read_text(encoding="utf-8"))
+            self.assertTrue(scan_md.read_text(encoding="utf-8").strip())
+            self.assertTrue(fix_log.read_text(encoding="utf-8").startswith("# Surgery log - "))
+
+    def test_mid_write_failure_at_remaining_cli_sites_preserves_old_and_absent_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            skill = self._write_fixable_skill(root)
+            real_named_temp = tempfile.NamedTemporaryFile
+
+            def failing_tempfile(*args, **kwargs):
+                return _PartialThenFail(real_named_temp(*args, **kwargs))
+
+            cases = [
+                ("scan_plan", "scan-plan.json", lambda p: [
+                    "scan", str(skill), "--no-semantic", "--ci", "--plan", str(p)]),
+                ("scan_md", "scan.md", lambda p: [
+                    "scan", str(skill), "--no-semantic", "--ci",
+                    "--plan", str(root / "ok-plan.json"), "--md", str(p)]),
+                ("scan_json", "scan.json", lambda p: [
+                    "scan", str(skill), "--no-semantic", "--ci",
+                    "--plan", str(root / "ok-plan.json"), "--json", str(p)]),
+                ("fix_log", "fix-log.md", lambda p: [
+                    "fix", str(skill), "--no-semantic", "--log", str(p)]),
+                ("tailor_plan", "tailor-plan.json", lambda p: [
+                    "tailor", str(skill), "--plan", str(p)]),
+                ("coverage_json", "coverage.json", lambda p: [
+                    "coverage", str(skill), "--no-semantic", "--json", str(p)]),
+            ]
+            for label, filename, argv_fn in cases:
+                for had_existing in (True, False):
+                    with self.subTest(site=label, existing=had_existing):
+                        case_dir = root / f"{label}-{had_existing}"
+                        case_dir.mkdir()
+                        target = case_dir / filename
+                        old = '{"old": true}\n'
+                        if had_existing:
+                            target.write_text(old, encoding="utf-8")
+                        argv = argv_fn(target)
+                        # Ensure auxiliary plan writes stay outside case_dir for scan_md/scan_json.
+                        with redirect_stdout(io.StringIO()), \
+                                mock.patch("builtins.input", return_value="q"), \
+                                mock.patch("surgeon.atomic.tempfile.NamedTemporaryFile",
+                                           side_effect=lambda *a, **kw: failing_tempfile(*a, **kw)
+                                           if kw.get("dir") == case_dir else real_named_temp(*a, **kw)):
+                            with self.assertRaisesRegex(OSError, "simulated crash"):
+                                cli.main(argv)
+                        if had_existing:
+                            self.assertEqual(old, target.read_text(encoding="utf-8"))
+                            self.assertEqual([filename], [p.name for p in case_dir.iterdir()])
+                        else:
+                            self.assertFalse(target.exists())
+                            self.assertEqual([], list(case_dir.iterdir()))
+
+
 if __name__ == "__main__":
     unittest.main()
